@@ -27,6 +27,12 @@ export function popover(anchor, node, { cls = '', onClose } = {}) {
   const w = node.offsetWidth, h = node.offsetHeight, W = innerWidth, H = innerHeight;
   node.style.left = Math.max(10, Math.min(W - w - 10, (a.left + a.right) / 2 - w / 2)) + 'px';
   const below = a.bottom + (node.classList.contains('acctp') ? 16 : 8), above = a.top - h - 8;
+  if (anchor.closest?.('.pbar.vert')) { // beside a vertical tool bar, not on top of it
+    const b = anchor.closest('.pbar').getBoundingClientRect();
+    node.style.left = (b.left < W / 2 ? b.right + 10 : b.left - w - 10) + 'px';
+    node.style.top = Math.max(10, Math.min(H - h - 10, (a.top + a.bottom) / 2 - h / 2)) + 'px';
+    return close;
+  }
   node.style.top = Math.max(10, below + h < H - 10 ? below : above > 10 ? above : H - h - 10) + 'px';
   return close;
 }

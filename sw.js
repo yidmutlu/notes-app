@@ -1,5 +1,5 @@
 // Change VERSION whenever any file changes; the iPad then downloads the new copy.
-const VERSION = 'v2';
+const VERSION = 'v3';
 const FILES = [
 "./",
 "app.css",
@@ -8,6 +8,7 @@ const FILES = [
 "icons/icon-512.png",
 "index.html",
 "js/db.js",
+"js/dock.js",
 "js/editor.js",
 "js/extras.js",
 "js/icons.js",

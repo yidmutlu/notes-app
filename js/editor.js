@@ -3,6 +3,7 @@ import { icon } from './icons.js';
 import { esc, el, menu, popover, confirmBox, ask, toast, pick, deliver, closeLayer } from './ui.js';
 import * as ink from './ink.js';
 import { loadPdf, renderPdf } from './pdf.js';
+import { makeDock } from './dock.js';
 
 const root = document.getElementById('editor');
 const GAP = 14, BGW = 1200;
@@ -16,7 +17,7 @@ let T = {
   eraser: { s: 1, whole: false }, text: { c: '#000000', size: 20, font: 'Modern', b: false, i: false, align: 'left' }, el: { shape: 'auto', c: '#000000', w: 1 }, note: NOTES[2],
 };
 let onExit, tabs = [], doc = null, pages = [], ro = false, V = { s: 1, x: 0, y: 0 }, cw = 0, ch = 0, dpr = 2;
-let stage, main, over, mx, ox, moving = false, finger = false, hold = true;
+let bar, barTool, stage, main, over, mx, ox, moving = false, finger = false, hold = true;
 const views = new Map(), undos = new Map(), rts = new Map(), pdfs = new Map(), images = new Map(), names = new Map();
 const rt = p => { let r = rts.get(p.id); if (!r) rts.set(p.id, r = {}); return r; };
 const pageById = id => pages.find(p => p.id === id);
@@ -48,6 +49,7 @@ export function initEditor(o) {
     <div class="undo only-edit"><button data-t="undo" aria-label="Undo">${icon('undo', 20)}</button><button data-t="redo" aria-label="Redo">${icon('redo', 20)}</button></div><div class="pgno"></div><div class="pbar only-edit"></div></div>`;
   stage = root.querySelector('.stage'); [main, over] = stage.querySelectorAll('canvas');
   mx = main.getContext('2d'); ox = over.getContext('2d');
+  bar = makeDock(stage.querySelector('.pbar'), stage, { get: () => T.dock, set: d => { T.dock = d; saveTools(); } });
   new ResizeObserver(resize).observe(stage);
   addEventListener('pagehide', flush);
   document.addEventListener('visibilitychange', () => { if (document.hidden) { endText(); flush(); } });
@@ -138,7 +140,7 @@ function size() {
   cw = stage.clientWidth; ch = stage.clientHeight; dpr = Math.min(devicePixelRatio || 1, 2);
   for (const c of [main, over]) { c.width = cw * dpr; c.height = ch * dpr; c.style.width = cw + 'px'; c.style.height = ch + 'px'; }
 }
-function resize() { if (root.hidden || !doc || (stage.clientWidth === cw && stage.clientHeight === ch)) return; size(); clamp(); settle(); }
+function resize() { if (root.hidden || !doc || (stage.clientWidth === cw && stage.clientHeight === ch)) return; size(); clamp(); settle(); bar.place(); }
 function clamp() {
   V.s = Math.max(.35, Math.min(7, V.s));
   const w = pages[0].w * V.s, h = total() * V.s, m = 60;
@@ -520,7 +522,7 @@ function chrome() {
   root.querySelector('.tools').innerHTML = `<button data-t="thumbs" aria-label="Pages">${icon('thumbs', 25, 1.6)}</button><button data-t="find" aria-label="Search">${icon('search', 25, 1.6)}</button><button data-t="read" class="rd" aria-label="Read only">${icon('read', 25, 1.6)}<span>Read Only</span></button>
     <div class="mid">${b('lasso', 'lasso', 'Lasso')}<i></i>${b('pen', 'pen', 'Pen')}${b('eraser', 'eraser', 'Eraser')}${b('text', 'text', 'Text')}${b('sticker', 'sticker', 'Stickers')}${b('image', 'image', 'Image')}${b('elements', 'elements', 'Elements')}${b('note', 'note', 'Sticky note')}${b('laser', 'laser', 'Laser pointer')}<i></i>${b('mic', 'mic', 'Record audio')}${b('page', 'tools', 'Page tools')}</div>
     <div class="rt"><button class="only-edit" data-t="add" aria-label="Add page">${icon('addpage', 25, 1.6)}</button><button data-t="share" aria-label="Export">${icon('share', 25, 1.6)}</button><button data-t="more" aria-label="More">${icon('more', 26, 1.6)}</button></div>`;
-  bars(); undoState();
+  barTool = null; bars(); undoState();
 }
 const dot = (c, on, i) => `<button class="col ${on ? 'on' : ''}" data-c="${i}" aria-label="Color ${c}"><span class="dot" style="background:${c}">${on ? `<span style="color:${c === '#ffffff' || c === '#fdf37a' ? '#000' : '#fff'};display:grid">${icon('down', 10, 3)}</span>` : ''}</span></button>`;
 const line = (i, on, h) => `<button data-w="${i}" class="${on ? 'on' : ''}" aria-label="Thickness ${i + 1}"><span class="ln" style="height:${h}px"></span></button>`;
@@ -535,6 +537,8 @@ function bars() {
   else if (t === 'elements') h = `<button data-l="auto" class="${T.el.shape === 'auto' ? 'on' : ''}" aria-label="Draw a shape">${icon('shape', 24)}</button><button data-l="arrow" class="${T.el.shape === 'arrow' ? 'on' : ''}" aria-label="Arrow">${icon('arrow', 23)}</button><i></i>` + ['square', 'circle', 'triangle', 'diamond', 'rounded'].map(s => `<button data-l="${s}" class="${T.el.shape === s ? 'on' : ''}" aria-label="${s}">${icon(s, 22)}</button>`).join('') + '<i></i>' + [0, 1, 2].map(i => line(i, T.el.w === i, [1, 2, 3.5][i])).join('') + colorSet(T.el.c);
   else if (t === 'lasso' && clip) h = '<button class="txt" data-p="1">Paste</button>';
   n.innerHTML = h; n.style.display = h ? '' : 'none';
+  if (!h) return;
+  if (barTool !== t) { barTool = t; bar.place(); bar.pop(); } else bar.settle();
 }
 const colorSet = c => { const l = T.colors.includes(c) ? T.colors : [...T.colors, c]; return l.map((k, i) => dot(k, k === c, i)).join('') + `<button data-c="add" aria-label="Choose color">${icon('plus', 16, 2)}</button>`; };
 function colorPop(anchor, cur, fn, remove) {
