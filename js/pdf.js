@@ -16,3 +16,8 @@ export function renderPdf(page, canvas, width, region, onTask) {
   onTask?.(task);
   return task.promise;
 }
+let writer;
+export const pdfLib = () => writer ||= window.PDFLib ? Promise.resolve(window.PDFLib) : new Promise((ok, no) => {
+  const s = document.createElement('script'); s.src = base + 'pdf-lib.min.js';
+  s.onload = () => ok(window.PDFLib); s.onerror = () => { writer = null; no(new Error('A part of the app is missing. Open it once while online.')); }; document.head.append(s);
+});

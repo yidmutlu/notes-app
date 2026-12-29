@@ -2,6 +2,7 @@ import * as db from './db.js';
 import { icon, FOLDER_ICONS } from './icons.js';
 import { esc, el, menu, popover, sheet, confirmBox, ask, modal, toast, pick, deliver, closeLayer } from './ui.js';
 import { SECTIONS, PAPERS, PAPER_COLORS, drawPaper, customFile } from './ink.js';
+import { kindOf } from './kinds.js';
 import { openText, openStudy, initExtras } from './extras.js';
 import { openDoc, closeTabs, exportPdf, startRecording } from './editor.js';
 import { loadPdf, renderPdf } from './pdf.js';
@@ -33,7 +34,7 @@ export async function startLibrary() {
   await refresh();
 }
 export async function refresh() {
-  items = await db.all('items');
+  items = await db.all('items'); S.backup = await db.get('kv', 'lastBackup') || 0; S.snooze = await db.get('kv', 'snooze') || 0;
   render();
 }
 
@@ -71,7 +72,7 @@ function card(i) {
   let art;
   if (isDoc(i)) {
     const u = !i.cover && thumb(i), w = u ? Math.max(84, Math.min(135, Math.round(159 * (i.ratio || .75)) + 5)) : 126;
-    art = `<div class="cover" style="width:${w}px"><div${u ? ` style="background-image:url(${u})"` : ''}>${i.cover ? coverArt(i.cover) : u ? '' : `<div class="ph">${icon(i.kind === 'study' ? 'cards' : 'filter', 34, 1.3)}</div>`}</div>${star(i)}</div>`;
+    const wide = u && i.ratio > .9; art = `<div class="cover" style="width:${wide ? 156 : w}px${wide ? `;height:${Math.max(70, Math.round(151 / i.ratio))}px` : ''}"><div${u ? ` style="background-image:url(${u})"` : ''}>${i.cover ? coverArt(i.cover) : u ? '' : `<div class="ph">${icon(i.kind === 'study' ? 'cards' : i.kind === 'file' ? (/^audio/.test(i.mime) ? 'mic' : /^video/.test(i.mime) ? 'play' : 'file') : 'filter', 34, 1.3)}</div>`}</div>${star(i)}</div>`;
   } else {
     art = `<div class="fold"><svg class="f" width="144" height="125" viewBox="0 0 144 125"><path d="M.7 30V12A11 11 0 0 1 12 1h33c9 0 13 10 23 10h64a11 11 0 0 1 11.300 11v20" fill="#0b0a0b" stroke="#39393b" stroke-width="1.400"/><rect y="21" width="144" height="104" rx="13" fill="${i.color || '#1d191a'}"/><path d="M.7 34a13 13 0 0 1 13-12.300h116.600a13 13 0 0 1 13 12.300" fill="none" stroke="#ffffff30" stroke-width="1.400"/></svg><div class="g">${i.icon ? icon(i.icon, 36, 1.2) : ''}</div>${star(i)}</div>`;
   }
@@ -80,6 +81,12 @@ function card(i) {
 const sorted = l => l.sort((a, b) => S.prefs.sort === 'name' ? a.name.localeCompare(b.name, 'tr', { numeric: true }) : S.prefs.sort === 'type' ? a.type.localeCompare(b.type) * -1 || b.modified - a.modified : b.modified - a.modified);
 const grid = (l, e1, e2) => l.length ? `<div class="grid ${S.prefs.list ? 'rows' : ''}">${l.map(card).join('')}</div>` : `<div class="empty"><b>${e1}</b>${e2}</div>`;
 
+// After a week without a backup, a reminder appears above the documents.
+function reminder() {
+  const l = items.filter(isDoc); if (!l.length || Date.now() < S.snooze) return '';
+  const days = Math.floor((Date.now() - Math.max(S.backup, Math.min(...l.map(i => i.created)))) / 864e5); if (days < 7) return '';
+  return `<div class="remind">${icon('cloud', 30, 1.5)}<div><b>${S.backup ? `Last backup was ${days} days ago` : 'Your notes have no backup yet'}</b><span>They exist only on this iPad. Save a copy to iCloud Drive.</span></div><button data-a="later">Later</button><button class="go" data-a="dobackup">Back Up Now</button></div>`;
+}
 function content() {
   const kinds = { all: 'All', doc: 'Documents', folder: 'Folders' };
   const kind = l => S.prefs.kind === 'all' ? l : l.filter(i => i.type === S.prefs.kind);
@@ -96,7 +103,7 @@ function content() {
     case 'trash': return `<h1>Trash Bin</h1><div class="bar"><span style="color:#8b8b8e;font-size:16px">Items stay here until you delete them.</span><i style="margin-left:auto"></i>${items.some(i => i.trashed) ? '<button class="danger" data-a="empty">Empty Trash</button>' : ''}</div>${grid(items.filter(i => i.trashed && !i.trashedWith).sort((a, b) => b.trashed - a.trashed), 'Trash is empty', '')}`;
     default: {
       const l = sorted(kind(live().filter(i => (i.parent || null) === S.folder)));
-      return `${S.folder ? '' : '<h1>Documents</h1>'}${bar(true)}${grid(l, S.folder ? 'This folder is empty' : 'No documents yet', 'Tap New to create a notebook or import a PDF.')}`;
+      return `${S.folder ? '' : '<h1>Documents</h1>'}${bar(true)}${S.folder ? '' : reminder()}${grid(l, S.folder ? 'This folder is empty' : 'No documents yet', 'Tap New to create a notebook or import a PDF.')}`;
     }
   }
 }
@@ -201,6 +208,7 @@ async function makeDoc(name, o = {}, ratio = SIZES.Standard, w = 800) {
   await openDoc(doc.id);
 }
 async function openItem(i) {
+  if (i.kind === 'file') return openFile(i);
   if (i.kind !== 'text' && i.kind !== 'study') return openDoc(i.id);
   await db.put('items', { ...i, opened: Date.now() });
   i.kind === 'text' ? openText(i) : openStudy(i);
@@ -240,30 +248,53 @@ async function folderForm(f) {
 }
 const toJpeg = c => new Promise((ok, no) => c.toBlob(b => b ? b.arrayBuffer().then(ok) : no(new Error('Could not make a cover image')), 'image/jpeg', .85));
 
-async function importFiles(accept = 'application/pdf,image/*') {
-  const files = await pick(accept, true);
-  let last;
+async function importFiles(accept = '') {
+  const files = await pick(accept, true), failed = [];
+  let last, note = '';
   for (const f of files) {
     toast(`Importing ${f.name}`, true);
-    try { last = f.type === 'application/pdf' || /\.pdf$/i.test(f.name) ? await importPdf(f) : await importImage(f); }
-    catch (e) {
-      console.error(e);
-      await refresh();
-      toast(e.name === 'PasswordException' ? `${f.name} is password protected.` : e.name === 'QuotaExceededError' ? 'Storage is full.' : `Could not import ${f.name}: ${e.message}`);
-      return;
+    try {
+      if (/\.notesbackup$/i.test(f.name)) { failed.push(`${f.name}: use Cloud & Backup to restore a backup.`); continue; }
+      if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) last = await importPdf(f);
+      else if (/^image\//.test(f.type) || /\.(heic|heif|png|jpe?g|gif|webp|bmp|avif|tiff?)$/i.test(f.name)) last = await importImage(f).catch(() => storeFile(f));
+      else if (kindOf(f.name)) {
+        const { toPdf } = await import('./office.js');
+        const r = await toPdf(f, p => toast(`Converting ${f.name} (${Math.round(p * 100)}%)`, true));
+        last = await importPdf(new File([r.bytes], f.name.replace(/\.\w+$/, '') + '.pdf', { type: 'application/pdf' }), r); note = r.note;
+      } else last = await storeFile(f);
+    } catch (e) {
+      console.error(f.name, e);
+      if (e.name === 'QuotaExceededError') { failed.push('Storage is full.'); break; }
+      if (e.name === 'PasswordException') { failed.push(`${f.name} is password protected.`); continue; }
+      try { last = await storeFile(f); failed.push(`${f.name} could not be converted (${e.message}). The original file was kept.`); } catch { failed.push(`${f.name}: ${e.message}`); }
     }
   }
   toast('');
-  if (files.length) await refresh();
-  if (files.length === 1 && last) await openDoc(last);
+  if (!files.length) return;
+  await refresh();
+  if (failed.length) await sheet('Import', `<p>${failed.map(esc).join('<br>')}</p>`, { ok: '', cancel: 'Close' }); else if (note) toast(note);
+  if (files.length === 1 && last && !failed.length) await openItem(byId(last));
 }
-async function importPdf(f) {
+// Files the app cannot show are kept as they are, to play or hand to another app.
+async function storeFile(f) {
+  const doc = newItem({ type: 'doc', kind: 'file', name: f.name, cover: null, mime: f.type || 'application/octet-stream' });
+  doc.audio = [{ file: await db.addFile(f, f.name) }]; // kept in this list so that backup and deletion include it
+  await db.put('items', doc); return doc.id;
+}
+async function openFile(i) {
+  const b = await db.fileBlob(i.audio[0].file); if (!b) return toast('This file is missing.');
+  const url = URL.createObjectURL(b), av = /^(audio|video)\//.exec(i.mime)?.[1], old = /\.(doc|ppt)$/i.test(i.name);
+  const n = el(`<div>${av ? `<${av} controls playsinline src="${url}" style="width:100%;border-radius:12px"></${av}>` : `<p>${old ? 'This is the old Office format from before 2007. Save it as .docx, .pptx or PDF, then import it again to write on it.' : 'This type of file cannot be shown here. You can send it to an app that opens it.'}</p>`}<button type="button" class="big">Open in Another App</button></div>`);
+  n.querySelector('.big').onclick = () => { closeLayer(); deliver(b, i.name); };
+  await sheet(i.name, n, { ok: '', cancel: 'Close' }); URL.revokeObjectURL(url);
+}
+async function importPdf(f, extra = {}) {
   const pdf = await loadPdf(await f.arrayBuffer());
   try {
     const doc = newItem({ type: 'doc', name: f.name.replace(/\.pdf$/i, ''), cover: null, paper: 'Blank', color: 'White' }), pages = [];
     for (let n = 1; n <= pdf.numPages; n++) {
       const p = await pdf.getPage(n), v = p.getViewport({ scale: 1 });
-      pages.push({ id: db.uid(), doc: doc.id, ord: n, w: 800, h: Math.round(800 * v.height / v.width), pdf: { file: '', n }, objs: [] });
+      pages.push({ id: db.uid(), doc: doc.id, ord: n, w: 800, h: Math.round(800 * v.height / v.width), pdf: { file: '', n, ...(extra.texts ? { text: extra.texts[n - 1] } : {}) }, title: extra.marks?.find(m => m.page === n - 1)?.title, objs: [] });
       if (n > 1) p.cleanup();
     }
     const c = document.createElement('canvas');
@@ -291,7 +322,7 @@ async function importImage(f, name = f.name.replace(/\.\w+$/, '')) {
 /* ---------- item actions ---------- */
 const kids = id => items.filter(i => i.parent === id).flatMap(i => [i, ...kids(i.id)]);
 async function duplicate(i) {
-  const d = { ...i, id: db.uid(), name: i.name + ' copy', created: Date.now(), modified: Date.now(), opened: null, audio: [] };
+  const d = { ...i, id: db.uid(), name: i.name + ' copy', created: Date.now(), modified: Date.now(), opened: null, audio: i.kind === 'file' ? i.audio : [] };
   await db.putMany('pages', (await db.pagesOf(i.id)).map(p => ({ ...p, id: db.uid(), doc: d.id })));
   await save(d);
 }
@@ -326,8 +357,8 @@ function itemMenu(i, at) {
     { label: i.fav ? 'Remove from Favorites' : 'Add to Favorites', icon: 'star', fn: () => save({ ...i, fav: !i.fav }) },
     { label: 'Move', icon: 'move', fn: () => moveItem(i) },
     isDoc(i) && { label: 'Duplicate', icon: 'copy', fn: () => duplicate(i) },
-    isDoc(i) && !['text', 'study'].includes(i.kind) && { label: 'Change Cover', icon: 'image', fn: () => changeCover(i) },
-    isDoc(i) && !['text', 'study'].includes(i.kind) && { label: 'Export PDF', icon: 'share', fn: () => exportPdf(i.id) },
+    isDoc(i) && !['text', 'study', 'file'].includes(i.kind) && { label: 'Change Cover', icon: 'image', fn: () => changeCover(i) },
+    isDoc(i) && !['text', 'study', 'file'].includes(i.kind) && { label: 'Export PDF', icon: 'share', fn: () => exportPdf(i.id) },
     '-', { label: 'Move to Trash', icon: 'trash', danger: true, fn: () => trash(i) }]);
 }
 async function changeCover(i) {
@@ -354,6 +385,7 @@ async function doBackup() {
   toast('Preparing backup', true);
   const b = await db.backup(), d = new Date();
   await db.put('kv', Date.now(), 'lastBackup');
+  S.backup = Date.now(); render();
   await deliver(b, `notes-backup-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.notesbackup`);
 }
 async function backupSheet() {
@@ -379,10 +411,10 @@ function account(anchor) {
     if (m === 'trash') go('trash');
     if (m === 'backup') backupSheet();
     if (m === 'settings') {
-      const f = await sheet('Settings', `<label style="display:flex;gap:12px;align-items:center;min-height:48px"><input type="checkbox" name="finger" ${await db.get('kv', 'finger') ? 'checked' : ''}><span>Draw with finger<br><small style="color:#999">When off, fingers scroll and zoom, and only Apple Pencil writes.</small></span></label><label style="display:flex;gap:12px;align-items:center;min-height:48px;margin-top:10px"><input type="checkbox" name="hold" ${await db.get('kv', 'nohold') ? '' : 'checked'}><span>Draw and hold to make a shape</span></label>`);
-      if (f) { const d = new FormData(f); await db.put('kv', d.has('finger'), 'finger'); await db.put('kv', !d.has('hold'), 'nohold'); }
+      const f = await sheet('Settings', `<label style="display:flex;gap:12px;align-items:center;min-height:48px"><input type="checkbox" name="finger" ${await db.get('kv', 'finger') ? 'checked' : ''}><span>Draw with finger<br><small style="color:#999">When off, fingers scroll and zoom, and only Apple Pencil writes.</small></span></label><label style="display:flex;gap:12px;align-items:center;min-height:48px;margin-top:10px"><input type="checkbox" name="hold" ${await db.get('kv', 'nohold') ? '' : 'checked'}><span>Draw and hold to make a shape</span></label><label style="display:flex;gap:12px;align-items:center;min-height:48px;margin-top:10px"><input type="checkbox" name="gest" ${await db.get('kv', 'nogest') ? '' : 'checked'}><span>Pen gestures<br><small style="color:#999">Scribble over ink to erase it. Circle ink, then press and hold the circle to select it.</small></span></label>`);
+      if (f) { const d = new FormData(f); await db.put('kv', d.has('finger'), 'finger'); await db.put('kv', !d.has('hold'), 'nohold'); await db.put('kv', !d.has('gest'), 'nogest'); }
     }
-    if (m === 'about') sheet('About', '<p>A personal notebook app that works offline and keeps everything on this iPad.</p><p>Built with PDF.js, pdf-lib and the Figtree typeface.</p>', { ok: '', cancel: 'Close' });
+    if (m === 'about') sheet('About', '<p>A personal notebook app that works offline and keeps everything on this iPad.</p><p>Opens PDF, images, Word (.docx), PowerPoint (.pptx), Excel, CSV, EPUB, Markdown, HTML and text files. Other files are kept as they are.</p><p>Built with PDF.js, pdf-lib, docx-preview, pptx-glimpse, SheetJS and the Figtree typeface.</p>', { ok: '', cancel: 'Close' });
   };
   popover(anchor, n);
 }
@@ -416,6 +448,8 @@ root.addEventListener('click', async e => {
   if (a === 'search') { S.view = 'search'; render(); root.querySelector('.searchbox input').focus(); return; }
   if (a === 'bell') { const l = await db.get('kv', 'lastBackup'); return menu(b, [{ label: l ? `Last backup: ${fmt(l)}` : 'No backup yet. Back up now', icon: 'cloud', fn: backupSheet }]); }
   if (a === 'acct') return account(b);
+  if (a === 'later') { await db.put('kv', Date.now() + 864e5, 'snooze'); return refresh(); }
+  if (a === 'dobackup') return doBackup();
   if (a === 'cloud') return backupSheet();
   if (a === 'layout') { S.prefs.list = !S.prefs.list; savePrefs(); return render(); }
   if (a === 'clear') { await db.putMany('items', items.filter(x => x.opened).map(x => ({ ...x, opened: null }))); return refresh(); }

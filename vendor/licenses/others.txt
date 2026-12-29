@@ -1,0 +1,5 @@
+resvg (https://github.com/linebender/resvg), Mozilla Public License 2.0: https://www.mozilla.org/MPL/2.0/
+resvg-wasm (https://github.com/yisibl/resvg-js), MPL-2.0
+@pdf-lib/fontkit (https://github.com/Hopding/fontkit), MIT
+Arimo, Tinos, Carlito fonts: Apache 2.0 / SIL Open Font License 1.1
+pptx-glimpse was modified: bold and italic fonts, table row heights.

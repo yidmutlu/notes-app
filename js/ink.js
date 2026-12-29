@@ -66,7 +66,10 @@ export function bbox(o) {
     for (let i = 0; i < o.pts.length; i += 3) { x0 = Math.min(x0, o.pts[i]); x1 = Math.max(x1, o.pts[i]); y0 = Math.min(y0, o.pts[i + 1]); y1 = Math.max(y1, o.pts[i + 1]); }
     const m = o.w * (o.tool === 'brush' ? 1.4 : .9) + 1;
     b = [x0 - m, y0 - m, x1 + m, y1 + m];
-  } else b = [o.x, o.y, o.x + o.w, o.y + (o.t === 't' ? textLines(o).length * o.size * 1.3 : o.h)];
+  } else {
+    b = [o.x, o.y, o.x + o.w, o.y + heightOf(o)];
+    if (o.r) { const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2, c = Math.abs(Math.cos(o.r)), s = Math.abs(Math.sin(o.r)), w = (o.w * c + heightOf(o) * s) / 2, h = (o.w * s + heightOf(o) * c) / 2; b = [cx - w, cy - h, cx + w, cy + h]; }
+  }
   boxes.set(o, b);
   return b;
 }
@@ -93,8 +96,16 @@ export function textLines(o) {
   return out;
 }
 
+const heightOf = o => o.t === 't' ? textLines(o).length * o.size * 1.3 : o.h;
+export function rotate(o, a, cx, cy) {
+  const c = Math.cos(a), s = Math.sin(a), X = (x, y) => cx + (x - cx) * c - (y - cy) * s, Y = (x, y) => cy + (x - cx) * s + (y - cy) * c;
+  if (o.pts) { const p = o.pts.slice(); for (let i = 0; i < p.length; i += 3) { p[i] = X(o.pts[i], o.pts[i + 1]); p[i + 1] = Y(o.pts[i], o.pts[i + 1]); } return { ...o, pts: p }; }
+  const h = heightOf(o), mx = o.x + o.w / 2, my = o.y + h / 2;
+  return { ...o, x: X(mx, my) - o.w / 2, y: Y(mx, my) - h / 2, r: (o.r || 0) + a };
+}
 export function drawObj(ctx, o, images) {
   ctx.save();
+  if (o.r) { const x = o.x + o.w / 2, y = o.y + heightOf(o) / 2; ctx.translate(x, y); ctx.rotate(o.r); ctx.translate(-x, -y); }
   if (o.t === 's') {
     if (o.tool === 'highlighter') { ctx.globalCompositeOperation = 'multiply'; ctx.globalAlpha = .45; }
     const p = pathOf(o);
@@ -144,13 +155,14 @@ export function hits(o, x, y, r) {
   return false;
 }
 // Returns null when nothing was touched, otherwise the new object list.
-export function erase(objs, x, y, r, whole) {
+export function erase(objs, x, y, r, whole, only = 'all') {
   let changed = false;
   const out = [];
   for (const o of objs) {
-    if (o.t !== 's' || !hits(o, x, y, r)) { out.push(o); continue; }
+    const mine = only === 'tape' ? o.t === 'p' : o.t === 's' && (only === 'all' || (o.tool === 'highlighter') === (only === 'highlighter'));
+    if (!mine || !hits(o, x, y, r)) { out.push(o); continue; }
     changed = true;
-    if (whole) continue;
+    if (whole || o.t === 'p') continue;
     const p = fill(o.pts, Math.max(1, r / 3)), R = r + o.w / 4;
     let run = [];
     const flush = () => { if (run.length >= 6) out.push({ ...o, pts: run }); run = []; };
@@ -173,6 +185,26 @@ export function inside(poly, x, y) {
   for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2)
     if ((poly[i + 1] > y) !== (poly[j + 1] > y) && x < (poly[j] - poly[i]) * (y - poly[i + 1]) / (poly[j + 1] - poly[i + 1]) + poly[i]) r = !r;
   return r;
+}
+
+// Scribbling back and forth over ink erases it. Returns the remaining objects, or null when this is not a scribble.
+export function scribble(pts, objs) {
+  if (pts.length < 45) return null;
+  const turns = k => { let lo = 1e9, hi = -1e9; for (let i = k; i < pts.length; i += 3) { lo = Math.min(lo, pts[i]); hi = Math.max(hi, pts[i]); } const need = (hi - lo) * .3; let n = 0, dir = 0, ext = pts[k]; for (let i = k; i < pts.length; i += 3) { const d = pts[i] - ext; if (!dir) { if (Math.abs(d) > need) { dir = Math.sign(d); ext = pts[i]; } } else if (d * dir > 0) ext = pts[i]; else if (-d * dir > need) { n++; dir = -dir; ext = pts[i]; } } return hi - lo > 8 ? n : 0; };
+  if (turns(0) < 5 && turns(1) < 6) return null;
+  const me = { t: 's', w: 1, pts }, gone = new Set();
+  for (const o of objs) if (o.t === 's') { let n = 0, t = 0; for (let i = 0; i < o.pts.length; i += 3) { t++; if (hits(me, o.pts[i], o.pts[i + 1], 7)) n++; } if (n >= t * .5) gone.add(o); }
+  return gone.size ? objs.filter(o => !gone.has(o)) : null;
+}
+export function closed(pts) {
+  let len = 0; for (let i = 3; i < pts.length; i += 3) len += Math.hypot(pts[i] - pts[i - 3], pts[i + 1] - pts[i - 2]);
+  return len > 90 && Math.hypot(pts[0] - pts.at(-3), pts[1] - pts.at(-2)) < len * .18;
+}
+export function within(poly, objs) {
+  return objs.filter(o => {
+    if (!o.pts) { const b = bbox(o); return inside(poly, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2); }
+    let n = 0, t = 0; for (let i = 0; i < o.pts.length; i += 3) { t++; if (inside(poly, o.pts[i], o.pts[i + 1])) n++; } return n > t * .5;
+  });
 }
 
 // Turns a rough drawing into a line, ellipse, triangle or quadrilateral.

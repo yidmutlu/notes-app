@@ -1,9 +1,11 @@
 import * as db from './db.js';
 import { icon } from './icons.js';
-import { esc, el, menu, popover, confirmBox, ask, toast, pick, deliver, closeLayer } from './ui.js';
+import { esc, el, menu, popover, sheet, confirmBox, ask, toast, pick, deliver, closeLayer } from './ui.js';
 import * as ink from './ink.js';
-import { loadPdf, renderPdf } from './pdf.js';
+import { loadPdf, renderPdf, pdfLib } from './pdf.js';
 import { makeDock } from './dock.js';
+import { timerMenu, stop as stopTimer } from './timer.js';
+import { toggleRuler, rulerOn, isRuler, edgeAt } from './ruler.js';
 
 const root = document.getElementById('editor');
 const GAP = 14, BGW = 1200;
@@ -14,10 +16,10 @@ const ERASERS = [6, 14, 32];
 let T = {
   tool: 'pen', kind: 'fountain', colors: ['#1573ff', '#000000', '#ff0000', '#ffffff', '#7a00d0'],
   pens: { fountain: { c: '#000000', w: 1 }, ball: { c: '#000000', w: 1 }, brush: { c: '#000000', w: 1 }, highlighter: { c: '#fdf37a', w: 1 }, tape: { c: '#f9c79a', w: 1 }, shape: { c: '#000000', w: 1 } },
-  eraser: { s: 1, whole: false }, text: { c: '#000000', size: 20, font: 'Modern', b: false, i: false, align: 'left' }, el: { shape: 'auto', c: '#000000', w: 1 }, note: NOTES[2],
+  eraser: { s: 1, whole: false }, text: { c: '#000000', size: 20, font: 'Modern', b: false, i: false, align: 'left' }, el: { shape: 'auto', c: '#000000', w: 1 }, note: NOTES[2], only: 'all', favs: [],
 };
 let onExit, tabs = [], doc = null, pages = [], ro = false, V = { s: 1, x: 0, y: 0 }, cw = 0, ch = 0, dpr = 2;
-let bar, barTool, stage, main, over, mx, ox, moving = false, finger = false, hold = true;
+let bar, barTool, stage, main, over, mx, ox, moving = false, finger = false, hold = true, gestures = true, paneMode = false, backTool = null, loop = null, loopTimer, guides = null, play = null;
 const views = new Map(), undos = new Map(), rts = new Map(), pdfs = new Map(), images = new Map(), names = new Map();
 const rt = p => { let r = rts.get(p.id); if (!r) rts.set(p.id, r = {}); return r; };
 const pageById = id => pages.find(p => p.id === id);
@@ -44,7 +46,12 @@ const saveTools = () => db.put('kv', T, 'tools');
 
 /* ---------- opening and tabs ---------- */
 export function initEditor(o) {
-  onExit = o.onExit;
+  onExit = o.onExit; paneMode = !!o.pane;
+  addEventListener('message', async e => {
+    if (e.origin !== location.origin) return;
+    if (paneMode && e.data === 'leave') { if (doc) await leave(); parent.postMessage('left', location.origin); }
+    if (!paneMode && (e.data === 'left' || e.data === 'close-pane')) e.data === 'left' ? dropPane() : closePane();
+  });
   root.innerHTML = `<div class="tabs"></div><div class="tools"></div><div class="stage"><canvas></canvas><canvas></canvas>
     <div class="undo only-edit"><button data-t="undo" aria-label="Undo">${icon('undo', 20)}</button><button data-t="redo" aria-label="Redo">${icon('redo', 20)}</button></div><div class="pgno"></div><div class="pbar only-edit"></div></div>`;
   stage = root.querySelector('.stage'); [main, over] = stage.querySelectorAll('canvas');
@@ -69,9 +76,10 @@ export function initEditor(o) {
   });
 }
 export async function openDoc(id) {
+  if (pane?.dataset.id === id) return toast('This document is open on the right.');
   if (doc) await leave();
   T = Object.assign(T, await db.get('kv', 'tools'));
-  finger = !!await db.get('kv', 'finger'); hold = !await db.get('kv', 'nohold');
+  finger = !!await db.get('kv', 'finger'); hold = !await db.get('kv', 'nohold'); gestures = !await db.get('kv', 'nogest');
   const d = await db.get('items', id), ps = await db.pagesOf(id);
   if (!d || !ps.length) { toast('This document could not be opened.'); return exit(); }
   doc = d; pages = ps; names.set(id, d.name);
@@ -90,7 +98,7 @@ export async function openDoc(id) {
 }
 async function leave() {
   cancelAnimationFrame(inertia); clearTimeout(settleTimer); clearTimeout(idleTimer);
-  endText(); closePanel(); clearSel(); stopRec();
+  endText(); closePanel(); clearSel(); stopRec(); closePlayer();
   views.set(doc.id, { ...V });
   const id = doc.id, own = doc.ownCover || (doc.cover && !firstTouched), at = pages.indexOf(current());
   await flush();
@@ -101,7 +109,26 @@ async function leave() {
   for (const r of rts.values()) freeRt(r);
   rts.clear(); doc = null; pages = [];
 }
+/* ---------- second document beside this one ---------- */
+let pane = null, paneDone;
+function openPane(id) {
+  if (pane) return toast('Close the document on the right first.');
+  pane = el(`<div class="beside"><iframe title="Second document" allow="microphone" src="./?pane=${encodeURIComponent(id)}"></iframe></div>`); pane.dataset.id = id;
+  document.body.append(pane); document.body.classList.add('split');
+}
+function dropPane() { pane?.remove(); pane = null; document.body.classList.remove('split'); paneDone?.(); paneDone = null; }
+function closePane() { // the other side saves first, then answers "left"
+  if (!pane) return Promise.resolve();
+  return new Promise(ok => { paneDone = ok; pane.querySelector('iframe').contentWindow.postMessage('leave', location.origin); setTimeout(() => { if (paneDone === ok) dropPane(); }, 3000); });
+}
+async function chooseBeside() {
+  const l = (await db.all('items')).filter(i => i.type === 'doc' && !i.trashed && !['text', 'study', 'file'].includes(i.kind) && i.id !== doc.id).sort((a, b) => (b.opened || b.modified) - (a.opened || a.modified)).slice(0, 40);
+  if (!l.length) return toast('There is no other document to open.');
+  menu(root.querySelector('[data-t=more]'), l.map(i => ({ label: i.name, icon: 'doc', fn: () => openPane(i.id) })));
+}
 async function exit() {
+  if (paneMode) return parent.postMessage('close-pane', location.origin);
+  stopTimer(); if (rulerOn()) toggleRuler(stage); await closePane();
   if (doc) await leave();
   root.hidden = true;
   for (const p of pdfs.values()) p.then(d => d.loadingTask.destroy(), () => {});
@@ -140,7 +167,9 @@ function size() {
   cw = stage.clientWidth; ch = stage.clientHeight; dpr = Math.min(devicePixelRatio || 1, 2);
   for (const c of [main, over]) { c.width = cw * dpr; c.height = ch * dpr; c.style.width = cw + 'px'; c.style.height = ch + 'px'; }
 }
-function resize() { if (root.hidden || !doc || (stage.clientWidth === cw && stage.clientHeight === ch)) return; size(); clamp(); settle(); bar.place(); }
+function resize() { if (root.hidden || !doc || (stage.clientWidth === cw && stage.clientHeight === ch)) return;
+  const was = cw, y = V.y / V.s; size(); if (was && was !== cw && doc.kind !== 'board') { V.s *= cw / was; V.y = y * V.s; } // keep the page as wide as before, relative to the screen
+  clamp(); settle(); bar.place(); }
 function clamp() {
   V.s = Math.max(.35, Math.min(7, V.s));
   const w = pages[0].w * V.s, h = total() * V.s, m = 60;
@@ -161,7 +190,7 @@ function paint() {
   mx.setTransform(1, 0, 0, 1, 0, 0); mx.fillStyle = '#1a191b'; mx.fillRect(0, 0, main.width, main.height);
   for (const p of visible()) {
     const r = rt(p); at(mx, p);
-    if (moving && r.cache && !r.stale) mx.drawImage(r.cache, 0, 0, p.w, p.h); else crisp(p);
+    if (moving && !play && r.cache && !r.stale) mx.drawImage(r.cache, 0, 0, p.w, p.h); else crisp(p);
   }
   overlay(); placeText();
   const n = pages.indexOf(current()) + 1, e = stage.querySelector('.pgno'), t = `${n} of ${pages.length}`;
@@ -176,7 +205,7 @@ function crisp(p) {
     if (r.bg) mx.drawImage(r.bg, 0, 0, p.w, p.h);
     if (r.hi) mx.drawImage(r.hi.c, r.hi.x, r.hi.y, r.hi.w, r.hi.h);
   } else ink.drawPaper(mx, p.w, p.h, p.paper, p.color, images, [x0, y0, x1, y1]);
-  for (const o of p.objs) { const b = ink.bbox(o); if (b[3] > y0 && b[1] < y1 && b[2] > x0 && b[0] < x1 && o !== editing?.o) ink.drawObj(mx, o, images); }
+  for (const o of p.objs) { const b = ink.bbox(o); if (b[3] > y0 && b[1] < y1 && b[2] > x0 && b[0] < x1 && o !== editing?.o && o !== editing?.o.src) { if (play && o.at > play.now && o.at <= play.end) { mx.globalAlpha = .14; ink.drawObj(mx, o.tool === 'highlighter' ? { ...o, tool: 'ball', w: 1 } : o, images); mx.globalAlpha = 1; } else ink.drawObj(mx, o, images); } }
   mx.restore();
 }
 const freeRt = r => { r.task?.cancel(); r.task = null; for (const c of [r.bg, r.cache, r.hi?.c]) if (c) c.width = 0; r.bg = r.cache = r.hi = null; r.busy = false; };
@@ -255,7 +284,7 @@ const press = e => {
   const v = live?.v || 0; return Math.max(.22, .52 - v * .09);
 };
 function down(e) {
-  if (e.target !== stage) return;
+  if (e.target !== stage && !(e.pointerType !== 'touch' && isRuler(e.target))) return;
   e.preventDefault(); closeLayer(); cancelAnimationFrame(inertia);
   const [x, y] = xy(e);
   if (e.pointerType === 'touch') {
@@ -276,19 +305,23 @@ function begin(p, x, y, e) {
   if (tool === 'laser') { live = { laser: true, pts: [] }; addLaser(x, y); return; }
   if (tool === 'lasso' && sel) {
     const q = pageById(sel.id), [wx, wy0] = toWorld(x, y), wy = wy0 - q.top, b = selBox();
-    const m = 16 / V.s;
-    if (Math.hypot(wx - b[2], wy - b[3]) < m * 1.4) drag = { m: 'scale', b };
+    const m = 16 / V.s, mid = (b[0] + b[2]) / 2;
+    if (Math.hypot(wx - mid, wy - b[1] + 26 / V.s) < m * 1.3) drag = { m: 'rot', cx: mid, cy: (b[1] + b[3]) / 2, a: Math.atan2(wy - (b[1] + b[3]) / 2, wx - mid) };
+    else if (Math.hypot(wx - b[2], wy - b[3]) < m * 1.4) drag = { m: 'scale', b };
     else if (wx > b[0] - m && wx < b[2] + m && wy > b[1] - m && wy < b[3] + m) drag = { m: 'move' };
-    if (drag) { Object.assign(drag, { q, before: q.objs, set: sel.set, x: wx, y: wy }); stage.querySelector('.selbar')?.remove(); return; }
+    if (drag) { Object.assign(drag, { q, before: q.objs, set: sel.set, x: wx, y: wy, box: b }); stage.querySelector('.selbar')?.remove(); return; }
     clearSel();
+    if (backTool) { setTool(backTool); drag = { m: 'none' }; return; }
   }
   if (!p) { drag = { m: 'none' }; return; }
-  const [wx, wy0] = toWorld(x, y), wy = wy0 - p.top;
+  let [wx, wy] = toWorld(x, y); wy -= p.top;
   if (tool === 'pen') {
     const o = T.pens[T.kind];
     if (T.kind === 'tape') { const t = p.objs.findLast(a => a.t === 'p' && ink.hits(a, wx, wy, 0)); if (t) { drag = { m: 'none' }; return change(p, p.objs.map(a => a === t ? { ...a, off: !a.off } : a)); } }
-    live = { p, kind: T.kind, c: o.c, w: KINDS[T.kind][o.w], pts: [wx, wy, press(e)], t: e.timeStamp, sx: x, sy: y, hx: x, hy: y };
-    armHold(); overlay();
+    const edge = edgeAt(x, y); if (edge) { [x, y] = edge(x, y); [wx, wy] = toWorld(x, y); wy -= p.top; }
+    live = { p, edge, kind: T.kind, c: o.c, w: KINDS[T.kind][o.w], pts: [wx, wy, press(e)], t: e.timeStamp, sx: x, sy: y, hx: x, hy: y };
+    if (gestures && loop && loop.p === p && p.objs.at(-1) === loop.o && ink.hits(loop.o, wx, wy, 14 / V.s)) { clearTimeout(loopTimer); loopTimer = setTimeout(loopToLasso, 430); }
+    if (!edge) armHold(); overlay();
   } else if (tool === 'elements') live = { p, el: T.el.shape, kind: 'shape', c: T.el.c, w: KINDS.shape[T.el.w], pts: [wx, wy, .4], ax: wx, ay: wy, t: 0 };
   else if (tool === 'eraser') { drag = { m: 'erase', snap: new Map(), x, y, sx: x, sy: y }; eraseAt(x, y); }
   else if (tool === 'lasso') drag = { m: 'lasso', p, poly: [wx, wy], sx: x, sy: y };
@@ -305,22 +338,35 @@ function move(e) {
     if (live.done) return;
     if (live.el && live.el !== 'auto') { const [wx, wy] = toWorld(x, y); live.pts = shapePts(live.el, live.ax, live.ay, wx, wy - live.p.top); return overlay(); }
     for (const c of ev) addPoint(c);
-    live.pred = (e.getPredictedEvents?.() || []).slice(0, 2).flatMap(c => { const [a, b] = toWorld(...xy(c)); return [a, b - live.p.top, live.pts.at(-1)]; });
-    if (Math.hypot(x - live.hx, y - live.hy) > 4) { live.hx = x; live.hy = y; armHold(); }
+    live.pred = live.edge ? null : (e.getPredictedEvents?.() || []).slice(0, 2).flatMap(c => { const [a, b] = toWorld(...xy(c)); return [a, b - live.p.top, live.pts.at(-1)]; });
+    if (!live.edge && Math.hypot(x - live.hx, y - live.hy) > 4) { live.hx = x; live.hy = y; clearTimeout(loopTimer); armHold(); }
     return overlay();
   }
   if (!drag) return;
   if (drag.m === 'erase') { const d = Math.hypot(x - drag.x, y - drag.y), n = Math.max(1, Math.ceil(d / 6)); for (let i = 1; i <= n; i++) eraseAt(drag.x + (x - drag.x) * i / n, drag.y + (y - drag.y) * i / n); drag.x = x; drag.y = y; hover = [x, y]; overlay(); }
   else if (drag.m === 'lasso') { if (Math.hypot(x - drag.sx, y - drag.sy) > 10) drag.far = true; for (const c of ev) { const [a, b] = toWorld(...xy(c)); drag.poly.push(a, b - drag.p.top); } overlay(); }
-  else if (drag.m === 'move' || drag.m === 'scale') {
+  else if (drag.m === 'rot') {
+    const q = drag.q, [wx, wy] = toWorld(x, y), set = new Set(); let a = Math.atan2(wy - q.top - drag.cy, wx - drag.cx) - drag.a; const s = Math.round(a / (Math.PI / 4)) * Math.PI / 4; if (Math.abs(a - s) < .05) a = s;
+    q.objs = drag.before.map(o => { if (!drag.set.has(o)) return o; const n = ink.rotate(o, a, drag.cx, drag.cy); set.add(n); return n; }); sel.set = set; rt(q).stale = true; draw();
+  } else if (drag.m === 'move' || drag.m === 'scale') {
     const q = drag.q, [wx, wy0] = toWorld(x, y), wy = wy0 - q.top, b = drag.b;
+    let dx = wx - drag.x, dy = wy - drag.y; if (!b) [dx, dy] = snap(q, dx, dy);
     const k = b ? Math.max(.08, Math.max((wx - b[0]) / (b[2] - b[0]), (wy - b[1]) / (b[3] - b[1]))) : 1, set = new Set();
-    q.objs = drag.before.map(o => { if (!drag.set.has(o)) return o; const n = b ? ink.transform(o, 0, 0, k, b[0], b[1]) : ink.transform(o, wx - drag.x, wy - drag.y); set.add(n); return n; });
+    q.objs = drag.before.map(o => { if (!drag.set.has(o)) return o; const n = b ? ink.transform(o, 0, 0, k, b[0], b[1]) : ink.transform(o, dx, dy); set.add(n); return n; });
     sel.set = set; rt(q).stale = true; draw();
   }
 }
+function loopToLasso() { // a circle followed by a long press on it becomes a selection
+  if (!live || !loop || Math.hypot(live.sx - live.hx, live.sy - live.hy) > 5 || live.pts.length > 24) return;
+  const { p, o } = loop, rest = p.objs.filter(a => a !== o), poly = []; loop = null; live = null; clearTimeout(holdTimer);
+  for (let i = 0; i < o.pts.length; i += 3) poly.push(o.pts[i], o.pts[i + 1]);
+  const l = ink.within(poly, rest); if (!l.length) { drag = { m: 'none' }; return overlay(); }
+  hist().u.pop(); p.objs = rest; touch(p); undoState();
+  setTool('lasso'); backTool = 'pen'; drag = { m: 'none' }; select(p, l); draw();
+}
 function addPoint(c) {
-  const [x, y] = xy(c), l = live, dt = Math.max(1, c.timeStamp - l.t), d = Math.hypot(x - l.sx, y - l.sy);
+  let [x, y] = xy(c); const l = live; if (l.edge) [x, y] = l.edge(x, y);
+  const dt = Math.max(1, c.timeStamp - l.t), d = Math.hypot(x - l.sx, y - l.sy);
   if (d < .6) return;
   l.v = (l.v || 0) * .8 + d / dt * .2; l.t = c.timeStamp;
   l.sx += (x - l.sx) * .72; l.sy += (y - l.sy) * .72; // removes sensor jitter
@@ -328,6 +374,15 @@ function addPoint(c) {
   l.pts.push(+wx.toFixed(2), +(wy - l.p.top).toFixed(2), +(lp + (press(c) - lp) * .4).toFixed(3));
 }
 let holdTimer;
+// Pulls images, text and notes into line with their neighbours and the middle of the page.
+function snap(q, dx, dy) {
+  guides = null; if (![...drag.set].some(o => o.t !== 's')) return [dx, dy];
+  const b = drag.box, near = 6 / V.s, others = drag.before.filter(o => !drag.set.has(o) && o.t !== 's' && o.t !== 'p').map(ink.bbox), g = {};
+  const best = (i, d, mid) => { let r = null; for (const t of [mid, ...others.flatMap(o => [o[i], (o[i] + o[i + 2]) / 2, o[i + 2]])]) for (const e of [b[i], (b[i] + b[i + 2]) / 2, b[i + 2]]) { const f = t - e - d; if (Math.abs(f) < near && (!r || Math.abs(f) < Math.abs(r.f))) r = { f, t }; } return r; };
+  const h = best(0, dx, q.w / 2), v = best(1, dy, q.h / 2);
+  if (h) { dx += h.f; g.x = h.t; } if (v) { dy += v.f; g.y = v.t; } guides = { q, ...g };
+  return [dx, dy];
+}
 function armHold() {
   clearTimeout(holdTimer);
   if (hold && live && !live.el && live.kind !== 'tape') holdTimer = setTimeout(() => { if (!live || live.done) return; const s = ink.recognise(live.pts); if (s) { live.pts = s; live.pred = null; live.done = true; overlay(); } }, 550);
@@ -340,29 +395,30 @@ function up(e) {
   if (live?.laser) { live = null; return; }
   if (live) {
     const l = live; live = null;
-    if (!l.done && !l.el && l.kind !== 'shape') { const [wx, wy] = toWorld(x, y); if (Math.hypot(wx - l.pts.at(-3), wy - l.p.top - l.pts.at(-2)) > .3) l.pts.push(+wx.toFixed(2), +(wy - l.p.top).toFixed(2), l.pts.at(-1)); }
+    clearTimeout(loopTimer);
+    if (!l.done && !l.el && !l.edge && l.kind !== 'shape') { const [wx, wy] = toWorld(x, y); if (Math.hypot(wx - l.pts.at(-3), wy - l.p.top - l.pts.at(-2)) > .3) l.pts.push(+wx.toFixed(2), +(wy - l.p.top).toFixed(2), l.pts.at(-1)); }
     if ((l.kind === 'shape' && !l.el || l.el === 'auto') && !l.done) l.pts = ink.recognise(l.pts) || l.pts;
     if (l.el && l.pts.length < 6) return overlay();
-    const o = objOf(l), p = l.p;
+    const o = { ...objOf(l), at: Date.now() }, p = l.p, plain = !l.done && !l.el && !l.edge && ['fountain', 'ball', 'brush'].includes(l.kind);
+    if (gestures && plain) { const rest = ink.scribble(l.pts, p.objs); if (rest) { change(p, rest); return overlay(); } }
+    loop = plain && ink.closed(l.pts) ? { p, o } : null;
     commit([{ id: p.id, before: p.objs, after: [...p.objs, o] }]);
     if (raf) draw(); else { mx.save(); at(mx, p); mx.beginPath(); mx.rect(0, 0, p.w, p.h); mx.clip(); ink.drawObj(mx, o, images); mx.restore(); }
     return overlay();
   }
   const d = drag; drag = null; if (!d) return;
   if (d.m === 'erase') { commit([...d.snap].map(([id, before]) => ({ id, before, after: pageById(id).objs }))); draw(); if (e.pointerType !== 'mouse') hover = null; }
-  else if (d.m === 'move' || d.m === 'scale') { const after = d.q.objs; d.q.objs = d.before; if (after !== d.before) commit([{ id: d.q.id, before: d.before, after }]); selBar(); draw(); }
+  else if (d.m === 'move' || d.m === 'scale' || d.m === 'rot') { guides = null; const after = d.q.objs; d.q.objs = d.before; if (after !== d.before) commit([{ id: d.q.id, before: d.before, after }]); selBar(); draw(); }
   else if (d.m === 'lasso') {
     let set;
     if (!d.far) { const o = d.p.objs.findLast(a => ink.hits(a, d.poly[0], d.poly[1], 6 / V.s)); set = o ? [o] : []; }
-    else set = d.p.objs.filter(o => {
-      if (!o.pts) { const b = ink.bbox(o); return ink.inside(d.poly, (b[0] + b[2]) / 2, (b[1] + b[3]) / 2); }
-      let n = 0, t = 0; for (let i = 0; i < o.pts.length; i += 3) { t++; if (ink.inside(d.poly, o.pts[i], o.pts[i + 1])) n++; } return n > t * .5;
-    });
+    else set = ink.within(d.poly, d.p.objs);
     if (set.length) select(d.p, set); overlay();
   } else if (d.m === 'tap' && Math.hypot(x - d.sx, y - d.sy) < 14) tap(d.p, d.wx, d.wy);
 }
 function cancel(e) { touches.delete(e.pointerId); if (!touches.size) { gest = null; if (moving) settle(); } if (e.pointerId === penId) abort(); }
 function abort() {
+  clearTimeout(loopTimer); guides = null;
   clearTimeout(holdTimer); penId = null; live = null;
   if (drag?.m === 'erase') for (const [id, b] of drag.snap) pageById(id).objs = b;
   if (drag?.before) { drag.q.objs = drag.before; sel = null; }
@@ -382,7 +438,7 @@ function shapePts(s, a, b, c, d) {
 let hover = null;
 function eraseAt(x, y) {
   const p = pageAt(x, y); if (!p) return;
-  const [wx, wy] = toWorld(x, y), n = ink.erase(p.objs, wx, wy - p.top, ERASERS[T.eraser.s] / V.s, T.eraser.whole);
+  const [wx, wy] = toWorld(x, y), n = ink.erase(p.objs, wx, wy - p.top, ERASERS[T.eraser.s] / V.s, T.eraser.whole, T.only);
   if (!n) return;
   if (!drag.snap.has(p.id)) drag.snap.set(p.id, p.objs);
   p.objs = n; rt(p).stale = true; draw();
@@ -440,8 +496,10 @@ function paintOver() {
   if (sel) {
     const p = pageById(sel.id), b = selBox(); at(ox, p); ox.strokeStyle = '#2f8fe8'; ox.fillStyle = '#2f8fe8'; ox.lineWidth = 1.5 / V.s;
     ox.setLineDash([6 / V.s, 4 / V.s]); ox.strokeRect(b[0], b[1], b[2] - b[0], b[3] - b[1]); ox.setLineDash([]);
-    ox.beginPath(); ox.arc(b[2], b[3], 7 / V.s, 0, 7); ox.fill(); placeSelBar(b, p);
+    ox.beginPath(); ox.arc(b[2], b[3], 7 / V.s, 0, 7); ox.fill();
+    const m = (b[0] + b[2]) / 2; ox.beginPath(); ox.moveTo(m, b[1]); ox.lineTo(m, b[1] - 19 / V.s); ox.stroke(); ox.beginPath(); ox.arc(m, b[1] - 26 / V.s, 7 / V.s, 0, 7); ox.fillStyle = '#fff'; ox.fill(); ox.stroke(); placeSelBar(b, p);
   }
+  if (guides) { at(ox, guides.q); ox.strokeStyle = '#ff9500'; ox.lineWidth = 1.2 / V.s; ox.beginPath(); if (guides.x !== undefined) { ox.moveTo(guides.x, 0); ox.lineTo(guides.x, guides.q.h); } if (guides.y !== undefined) { ox.moveTo(0, guides.y); ox.lineTo(guides.q.w, guides.y); } ox.stroke(); }
   if (hover && T.tool === 'eraser') { ox.setTransform(dpr, 0, 0, dpr, 0, 0); ox.beginPath(); ox.arc(hover[0], hover[1], ERASERS[T.eraser.s], 0, 7); ox.strokeStyle = '#8888'; ox.fillStyle = '#ffffff50'; ox.lineWidth = 1; ox.fill(); ox.stroke(); }
   if (laser.length) {
     const now = performance.now(); laser = laser.filter(l => now - l[2] < 900); ox.setTransform(dpr, 0, 0, dpr, 0, 0); ox.lineCap = 'round'; ox.shadowColor = '#ff2020'; ox.shadowBlur = 10;
@@ -457,18 +515,19 @@ function clearSel() { sel = null; stage.querySelector('.selbar')?.remove(); over
 function selBar() {
   stage.querySelector('.selbar')?.remove(); if (!sel) return;
   const l = [...sel.set], one = l.length === 1 && (l[0].t === 't' || l[0].t === 'n');
-  stage.append(el(`<div class="selbar">${one ? '<button data-s="edit">Edit</button>' : ''}${l.some(o => o.c) ? '<button data-s="color">Color</button>' : ''}<button data-s="copy">Copy</button><button data-s="dup">Duplicate</button><button data-s="del" class="danger">Delete</button></div>`)); overlay();
+  stage.append(el(`<div class="selbar">${one ? '<button data-s="edit">Edit</button>' : ''}${l.some(o => o.c) ? '<button data-s="color">Color</button>' : ''}${recOf(l) ? '<button data-s="play">Play</button>' : ''}<button data-s="copy">Copy</button><button data-s="dup">Duplicate</button><button data-s="del" class="danger">Delete</button></div>`)); overlay();
 }
 function placeSelBar(b, p) {
   const n = stage.querySelector('.selbar'); if (!n) return;
   n.style.left = Math.max(8, Math.min(cw - n.offsetWidth - 8, V.x + (b[0] + b[2]) / 2 * V.s - n.offsetWidth / 2)) + 'px';
-  const top = V.y + (p.top + b[1]) * V.s - 54; n.style.top = (top < 8 ? Math.min(ch - 110, V.y + (p.top + b[3]) * V.s + 18) : top) + 'px';
+  const top = V.y + (p.top + b[1]) * V.s - 88; n.style.top = (top < 8 ? Math.min(ch - 110, V.y + (p.top + b[3]) * V.s + 18) : top) + 'px';
 }
 function dropSel() { const p = pageById(sel.id), s = sel.set; clearSel(); change(p, p.objs.filter(o => !s.has(o))); }
 function insert(p, l) { change(p, [...p.objs, ...l]); setTool('lasso'); select(p, l); }
 function selAct(a, b) {
   const p = pageById(sel.id), l = p.objs.filter(o => sel.set.has(o));
   if (a === 'del') dropSel();
+  if (a === 'play') { const m = recOf(l); clearSel(); openPlayer(m, Math.max(0, (Math.min(...l.filter(o => o.at).map(o => o.at)) - m.t) / 1000 - 2)); }
   if (a === 'dup') insert(p, l.map(o => ink.transform(o, 24, 24)));
   if (a === 'copy') { clip = l; bars(); toast('Copied. Tap Paste in the bar below.'); }
   if (a === 'edit') { clearSel(); editText(p, l[0]); }
@@ -499,7 +558,7 @@ function placeText() {
 function endText() {
   if (!editing) return;
   const { p, o, n, fresh } = editing, text = n.value; editing = null; n.onblur = null; n.remove(); scrollTo(0, 0);
-  const next = { ...o, text };
+  const next = { ...o, text, at: o.at || Date.now() };
   if (o.t === 'n') next.h = Math.max(o.h, ink.textLines(next).length * o.size * 1.3 + 24);
   const base = p.objs, orig = fresh ? null : base.find(a => a === o || a === o.src);
   delete next.src;
@@ -530,8 +589,8 @@ function bars() {
   const n = stage.querySelector('.pbar'), t = T.tool; let h = '';
   if (t === 'pen') {
     const o = T.pens[T.kind];
-    h = Object.entries({ fountain: 'fountain', ball: 'ball', brush: 'brush', highlighter: 'highlighter', tape: 'tape', shape: 'shape' }).map(([k, i]) => `<button data-k="${k}" class="kind ${k === T.kind ? 'on' : ''}" aria-label="${k} pen">${icon(i, 25, 1.6)}</button>`).join('') + '<i></i>' + [0, 1, 2].map(i => line(i, o.w === i, [1, 2, 3.5][i])).join('') + colorSet(o.c);
-  } else if (t === 'eraser') h = `<button data-e="whole" class="${T.eraser.whole ? 'on' : ''}" aria-label="Erase whole strokes">${icon('toggles', 22)}</button><i></i>` + ERASERS.map((r, i) => `<button data-e="${i}" class="${T.eraser.s === i ? 'on' : ''}" aria-label="Eraser size ${i + 1}"><span class="dot" style="background:#fff;width:${[10, 18, 28][i]}px;height:${[10, 18, 28][i]}px"></span></button>`).join('');
+    h = Object.entries({ fountain: 'fountain', ball: 'ball', brush: 'brush', highlighter: 'highlighter', tape: 'tape', shape: 'shape' }).map(([k, i]) => `<button data-k="${k}" class="kind ${k === T.kind ? 'on' : ''}" aria-label="${k} pen">${icon(i, 25, 1.6)}</button>`).join('') + '<i></i>' + [0, 1, 2].map(i => line(i, o.w === i, [1, 2, 3.5][i])).join('') + colorSet(o.c) + `<i></i><button data-f="1" aria-label="Favorite pens">${icon('star', 21, 1.6)}</button>`;
+  } else if (t === 'eraser') h = `<button class="txt" data-e="only">${{ all: 'All ink', pen: 'Pens', highlighter: 'Highlighter', tape: 'Tape' }[T.only]}${icon('down', 11, 2.6)}</button><button data-e="whole" class="${T.eraser.whole ? 'on' : ''}" aria-label="Erase whole strokes">${icon('toggles', 22)}</button><i></i>` + ERASERS.map((r, i) => `<button data-e="${i}" class="${T.eraser.s === i ? 'on' : ''}" aria-label="Eraser size ${i + 1}"><span class="dot" style="background:#fff;width:${[10, 18, 28][i]}px;height:${[10, 18, 28][i]}px"></span></button>`).join('');
   else if (t === 'text') { const x = T.text; h = `<button class="col on" data-c="text" aria-label="Text color"><span class="dot" style="background:${x.c};outline:1px solid #777"></span></button><button class="txt" data-x2="size">${x.size}${icon('down', 11, 2.6)}</button><button class="txt" data-x2="font">${x.font}${icon('down', 11, 2.6)}</button><button data-x2="b" class="${x.b ? 'on' : ''}" aria-label="Bold"><b>B</b></button><button data-x2="i" class="${x.i ? 'on' : ''}" aria-label="Italic"><em>I</em></button><button data-x2="align" aria-label="Alignment">${icon(x.align, 21)}</button>`; }
   else if (t === 'note') h = NOTES.map((c, i) => `<button data-n="${i}" class="${T.note === c ? 'on' : ''}" aria-label="Note color ${i + 1}"><span class="dot" style="background:${c};border-radius:5px;outline:0"></span></button>`).join('');
   else if (t === 'elements') h = `<button data-l="auto" class="${T.el.shape === 'auto' ? 'on' : ''}" aria-label="Draw a shape">${icon('shape', 24)}</button><button data-l="arrow" class="${T.el.shape === 'arrow' ? 'on' : ''}" aria-label="Arrow">${icon('arrow', 23)}</button><i></i>` + ['square', 'circle', 'triangle', 'diamond', 'rounded'].map(s => `<button data-l="${s}" class="${T.el.shape === s ? 'on' : ''}" aria-label="${s}">${icon(s, 22)}</button>`).join('') + '<i></i>' + [0, 1, 2].map(i => line(i, T.el.w === i, [1, 2, 3.5][i])).join('') + colorSet(T.el.c);
@@ -547,7 +606,13 @@ function colorPop(anchor, cur, fn, remove) {
   n.querySelector('input').onchange = e => { closeLayer(); fn(e.target.value); };
   popover(anchor, n);
 }
-function setTool(t) { endText(); if (t !== 'lasso') clearSel(); hover = null; T.tool = t; saveTools(); root.querySelectorAll('.mid [data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === t)); bars(); overlay(); }
+function favourites(b) {
+  const cur = { kind: T.kind, ...T.pens[T.kind] }, same = (x, y) => x.kind === y.kind && x.c === y.c && x.w === y.w, has = T.favs.some(f => same(f, cur));
+  const n = el(`<div class="favs"><h5>Favorite Pens</h5><div>${T.favs.map((f, i) => `<span><button data-u="${i}" class="${same(f, cur) ? 'on' : ''}" aria-label="${f.kind} pen">${icon(f.kind, 25, 1.6)}<s style="background:${f.c};height:${[3, 6, 10][f.w]}px"></s></button><button data-d="${i}" aria-label="Remove favorite">${icon('x', 11, 2.6)}</button></span>`).join('') || '<p>Save the pens you use most and switch with one tap.</p>'}</div>${has ? '' : '<button class="big" data-add>Save Current Pen</button>'}</div>`);
+  n.onclick = e => { const k = e.target.closest('button'); if (!k) return; closeLayer(); if (k.dataset.u) { const { kind, c, w } = T.favs[k.dataset.u]; T.kind = kind; T.pens[kind] = { c, w }; } else if (k.dataset.d) T.favs = T.favs.filter((_, i) => i !== +k.dataset.d); else T.favs = [...T.favs, cur].slice(-12); saveTools(); bars(); };
+  popover(b, n);
+}
+function setTool(t) { endText(); backTool = null; loop = null; if (t !== 'lasso') clearSel(); hover = null; T.tool = t; saveTools(); root.querySelectorAll('.mid [data-t]').forEach(b => b.classList.toggle('on', b.dataset.t === t)); bars(); overlay(); }
 
 async function onClick(e) {
   const b = e.target.closest('button,[data-tab]'); if (!b || !doc) return;
@@ -560,10 +625,12 @@ async function onClick(e) {
   if (d.pm) return pageMenu(+d.pm, b);
   if (!b.closest('.pbar')) return;
   const tgt = T.tool === 'elements' ? T.el : T.pens[T.kind];
+  if (d.f) return favourites(b);
   if (d.k) { T.kind = d.k; }
   if (d.w) tgt.w = +d.w;
   if (d.l) T.el.shape = d.l;
   if (d.n) T.note = NOTES[d.n];
+  if (d.e === 'only') return menu(b, [['all', 'All ink'], ['pen', 'Pens only'], ['highlighter', 'Highlighter only'], ['tape', 'Tape only']].map(([k, l]) => ({ label: l, on: T.only === k, fn: () => { T.only = k; saveTools(); bars(); } })));
   if (d.e) d.e === 'whole' ? (T.eraser.whole = !T.eraser.whole, toast(T.eraser.whole ? 'Erasing whole strokes' : 'Erasing only what you touch')) : T.eraser.s = +d.e;
   if (d.p) { const [p, x, y] = spot(); let l = [1e9, 1e9, -1e9, -1e9]; for (const o of clip) { const c = ink.bbox(o); l = [Math.min(l[0], c[0]), Math.min(l[1], c[1]), Math.max(l[2], c[2]), Math.max(l[3], c[3])]; } await loadImages([{ objs: clip }]); return insert(p, clip.map(o => ink.transform(o, x - (l[0] + l[2]) / 2, y - (l[1] + l[3]) / 2))); }
   if (d.c === 'text') return colorPop(b, T.text.c, c => restyle({ c }));
@@ -584,17 +651,18 @@ async function tool(t, b) {
     case 'redo': return redo();
     case 'home': return exit();
     case 'read': ro = !ro; endText(); clearSel(); hover = null; return chrome();
-    case 'thumbs': return panel('thumbs');
+    case 'thumbs': return panel(stage.querySelector('.panel[data-kind=outline]') ? 'outline' : 'thumbs');
     case 'find': return panel('find');
     case 'share': endText(); return exportPdf(doc.id);
     case 'docmenu': return menu(b, [{ label: 'Rename', icon: 'edit', fn: rename }, { label: 'Export PDF', icon: 'share', fn: () => exportPdf(doc.id) }]);
     case 'add': {
       if (doc.kind === 'board') return toast('A whiteboard is one large page.'); const i = pages.indexOf(current()); return menu(b, [{ label: 'Add Page After', icon: 'addpage', fn: () => addPage(i + 1) }, { label: 'Add Page Before', icon: 'addpage', fn: () => addPage(i) }, { label: 'Add Last Page', icon: 'addpage', fn: () => addPage(pages.length) }, '-', { label: 'Add Image as Page', icon: 'image', fn: () => imagePage(i + 1) }]); }
-    case 'more': return menu(b, [{ label: 'Rename', icon: 'edit', fn: rename }, { label: 'Go to Page', icon: 'doc', fn: async () => { const n = parseInt(await ask(`Go to page (1 to ${pages.length})`, '', 'Go')); if (n >= 1 && n <= pages.length) goTo(n - 1); } },
-      { label: 'Draw with Finger', icon: 'pen', on: finger, fn: () => { finger = !finger; db.put('kv', finger, 'finger'); toast(finger ? 'Finger draws. Use two fingers to scroll.' : 'Only Apple Pencil draws.'); } }, '-', { label: 'Clear Page', icon: 'eraser', danger: true, fn: () => { clearSel(); change(current(), []); toast('Page cleared. Undo brings it back.'); } }, { label: 'Delete Page', icon: 'trash', danger: true, fn: () => deletePage(pages.indexOf(current())) }]);
+    case 'more': return menu(b, [{ label: 'Rename', icon: 'edit', fn: rename }, { label: current().mark ? 'Remove Bookmark' : 'Bookmark Page', icon: 'mark', fn: () => bookmark(current()) }, { label: 'Add Page to Outline', icon: 'list', fn: () => addTitle(current()) }, { label: 'Go to Page', icon: 'doc', fn: async () => { const n = parseInt(await ask(`Go to page (1 to ${pages.length})`, '', 'Go')); if (n >= 1 && n <= pages.length) goTo(n - 1); } },
+      ...(paneMode ? [] : [pane ? { label: 'Close Right Document', icon: 'split', fn: closePane } : { label: 'Open Another Beside', icon: 'split', fn: chooseBeside }]),
+      { label: 'Draw with Finger', icon: 'pen', on: finger, fn: () => { finger = !finger; db.put('kv', finger, 'finger'); toast(finger ? 'Finger draws. Use two fingers to scroll.' : 'Only Apple Pencil draws.'); } }, '-', { label: 'Delete Specific Items', icon: 'eraser', fn: deleteTypes }, { label: 'Clear Page', icon: 'eraser', danger: true, fn: () => { clearSel(); change(current(), []); toast('Page cleared. Undo brings it back.'); } }, { label: 'Delete Page', icon: 'trash', danger: true, fn: () => deletePage(pages.indexOf(current())) }]);
     case 'page': {
       const c = current(), paper = c.pdf ? [] : [...ink.PAPERS.map(p => ({ label: `${p} paper`, on: c.paper === p, fn: () => setPaper({ paper: p }) })), '-', ...Object.keys(ink.PAPER_COLORS).map(k => ({ label: `${k} page`, on: c.color === k, fn: () => setPaper({ color: k }) })), '-'];
-      return menu(b, [...paper, { label: 'Fit to Width', icon: 'search', fn: fit }]);
+      return menu(b, [{ label: 'Ruler', icon: 'ruler', on: rulerOn(), fn: () => toggleRuler(stage) }, { label: 'Timer', icon: 'clock', fn: () => timerMenu(b, stage) }, { label: 'Fit to Width', icon: 'search', fn: fit }, ...(paper.length ? ['-', ...paper.slice(0, -1)] : [])]);
     }
     case 'mic': return recorder(b);
     case 'image': {
@@ -612,6 +680,15 @@ async function tool(t, b) {
     default: setTool(t);
   }
 }
+const recOf = l => (doc.audio || []).find(m => m.t && l.some(o => o.at >= m.t && o.at <= m.t + m.len * 1000));
+function bookmark(p) { p.mark = !p.mark; touch(p); toast(p.mark ? 'Page bookmarked' : 'Bookmark removed'); draw(); if (stage.querySelector('.panel .segs')) panel(stage.querySelector('.panel').dataset.kind, true); }
+async function addTitle(p) { const t = await ask('Outline title', p.title || '', 'Save'); if (t === null) return; p.title = t; touch(p); if (stage.querySelector('.panel[data-kind=outline]')) panel('outline', true); }
+async function deleteTypes() {
+  const K = { pen: ['Handwriting and shapes', o => o.t === 's' && o.tool !== 'highlighter'], hi: ['Highlighter', o => o.t === 's' && o.tool === 'highlighter'], tape: ['Tape', o => o.t === 'p'], text: ['Text', o => o.t === 't'], note: ['Sticky notes', o => o.t === 'n'], pic: ['Images and stickers', o => o.t === 'i' || o.t === 'e'] };
+  const f = await sheet('Delete Specific Items', `${Object.entries(K).map(([k, v]) => `<label class="chk"><input type="checkbox" name="${k}">${v[0]}</label>`).join('')}<h4>Where</h4><label class="chk"><input type="radio" name="all" value="" checked>This page</label><label class="chk"><input type="radio" name="all" value="1">All ${pages.length} pages</label>`, { ok: 'Delete', danger: true });
+  if (!f) return; const d = new FormData(f), t = Object.keys(K).filter(k => d.has(k)).map(k => K[k][1]); if (!t.length) return;
+  endText(); clearSel(); commit((d.get('all') ? pages : [current()]).map(p => { const a = p.objs.filter(o => !t.some(g => g(o))); return { id: p.id, before: p.objs, after: a.length === p.objs.length ? p.objs : a }; })); draw(); toast('Deleted. Undo brings it back.');
+}
 function fit() { const k = (cw - 24) / pages[0].w / V.s; zoomAt(cw / 2, 0, k); clamp(); settle(); }
 async function rename() { const n = await ask('Rename', doc.name); if (n) { await patchDoc(doc.id, { name: n }); names.set(doc.id, n); chrome(); } }
 
@@ -622,7 +699,7 @@ async function insertPage(i, p) {
   pages.splice(i, 0, p); await reorder();
   goTo(i); if (i === 0) firstTouched = true;
 }
-async function reorder() { pages.forEach((p, i) => p.ord = i + 1); layout(); await db.putMany('pages', pages); await patchDoc(doc.id, { modified: Date.now() }); clamp(); settle(); if (stage.querySelector('.panel .th')) panel('thumbs', true); }
+async function reorder() { pages.forEach((p, i) => p.ord = i + 1); layout(); await db.putMany('pages', pages); await patchDoc(doc.id, { modified: Date.now() }); clamp(); settle(); const op = stage.querySelector('.panel'); if (op?.querySelector('.segs')) panel(op.dataset.kind, true); }
 function addPage(i) {
   const n = pages[Math.max(0, Math.min(pages.length - 1, i - 1))];
   return insertPage(i, { id: db.uid(), doc: doc.id, w: n.w, h: n.pdf ? 1034 : n.h, paper: n.pdf ? doc.paper : n.paper, color: n.pdf ? doc.color : n.color, pdf: null, objs: [] });
@@ -649,16 +726,32 @@ function pageMenu(i, b) {
 }
 function goTo(i) { cancelAnimationFrame(inertia); V.y = 8 - pages[i].top * V.s; clamp(); settle(); }
 
+async function pdfOutline() {
+  const out = [], f = [...new Set(pages.filter(p => p.pdf).map(p => p.pdf.file))][0]; if (!f) return out;
+  const d = await pdfOf(f), at = new Map(pages.map((p, i) => [p.pdf?.file === f ? p.pdf.n : -1, i]));
+  const walk = async (l, lv) => { for (const x of l || []) { if (out.length > 600) return; try { const t = typeof x.dest === 'string' ? await d.getDestination(x.dest) : x.dest, r = t?.[0], n = r == null ? null : typeof r === 'number' ? r + 1 : await d.getPageIndex(r) + 1; if (at.has(n)) out.push({ i: at.get(n), t: x.title, lv }); } catch { /* broken link inside the PDF */ } if (lv < 3) await walk(x.items, lv + 1); } };
+  await walk(await d.getOutline(), 0); return out;
+}
 let watch;
 function closePanel() { watch?.disconnect(); stage.querySelector('.panel')?.remove(); }
 function panel(kind, keep) {
   const old = stage.querySelector('.panel'), same = old?.dataset.kind === kind, top = old?.scrollTop || 0;
   closePanel(); if (same && !keep) return;
   const n = el(`<div class="panel" data-kind="${kind}"></div>`); stage.append(n);
+  const segs = `<div class="segs"><button data-seg="thumbs" class="${kind === 'thumbs' ? 'on' : ''}">Pages</button><button data-seg="outline" class="${kind === 'outline' ? 'on' : ''}">Outline</button></div>`;
+  n.addEventListener('click', e => { const k = e.target.closest('[data-seg]')?.dataset.seg; if (k && k !== kind) { e.stopPropagation(); panel(k, true); } });
+  if (kind === 'outline') {
+    const row = (i, t, lv = 0, cl = '') => `<button class="res ${cl}" data-go="${i}" style="padding-left:${6 + lv * 14}px"><b>${esc(t)}</b>Page ${i + 1}</button>`;
+    const marks = pages.map((p, i) => p.mark ? row(i, p.title || 'Bookmark', 0, 'mk') : '').join(''), own = pages.map((p, i) => p.title ? row(i, p.title) : '').join('');
+    n.innerHTML = segs + (marks ? `<h6>Bookmarks</h6>${marks}` : '') + (own ? `<h6>Outline</h6>${own}` : '') + '<div class="book"></div>';
+    const none = '<p class="hint">Bookmark a page or add it to the outline from the menu in the top right corner.</p>';
+    pdfOutline().then(l => { if (!n.isConnected) return; n.querySelector('.book').innerHTML = l.length ? `<h6>Contents of the PDF</h6>${l.map(x => row(x.i, x.t, x.lv)).join('')}` : marks || own ? '' : none; }).catch(e => { console.error(e); n.querySelector('.book').innerHTML = marks || own ? '' : none; });
+    return;
+  }
   if (kind === 'thumbs') {
     const cur = pages.indexOf(current());
-    n.innerHTML = pages.map((p, i) => `<div class="th ${i === cur ? 'on' : ''}"><canvas data-i="${i}" style="height:${Math.round(150 * p.h / p.w)}px"></canvas>${i + 1}<button data-pm="${i}" aria-label="Page options">${icon('more', 20)}</button></div>`).join('');
-    n.onclick = e => { if (!e.target.closest('button')) { const c = e.target.closest('.th')?.querySelector('canvas'); if (c) goTo(+c.dataset.i); } };
+    n.innerHTML = segs + pages.map((p, i) => `<div class="th ${i === cur ? 'on' : ''}"><canvas data-i="${i}" style="height:${Math.round(150 * p.h / p.w)}px"></canvas>${p.mark ? `<em>${icon('mark', 15)}</em>` : ''}${i + 1}<button data-pm="${i}" aria-label="Page options">${icon('more', 20)}</button></div>`).join('');
+    n.onclick = e => { if (!e.target.closest('button') && !e.target.closest('.segs')) { const c = e.target.closest('.th')?.querySelector('canvas'); if (c) goTo(+c.dataset.i); } };
     watch = new IntersectionObserver(l => l.forEach(async x => {
       if (!x.isIntersecting) return; watch.unobserve(x.target); const p = pages[x.target.dataset.i]; if (!p) return;
       try { const c = await pageCanvas(p, 300); x.target.width = c.width; x.target.height = c.height; x.target.getContext('2d').drawImage(c, 0, 0); c.width = 0; } catch (e) { console.error(e); }
@@ -684,15 +777,28 @@ function panel(kind, keep) {
 }
 
 /* ---------- audio ---------- */
-let rec = null, player = null;
-function stopRec() { rec?.r.stop(); player?.pause(); player = null; }
+let rec = null;
+function stopRec() { rec?.r.stop(); }
+// Plays a recording; ink written later than the current moment is shown faintly.
+async function openPlayer(m, from = 0) {
+  closePlayer(); const b = await db.fileBlob(m.file); if (!b || !doc) return toast('This recording is missing.');
+  const a = new Audio(URL.createObjectURL(b)), clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  const n = el(`<div class="player"><button data-a="pp" aria-label="Play or pause">${icon('pause', 17)}</button><input type="range" min="0" max="${m.len}" step="0.1" value="${from}" aria-label="Position"><b></b><button data-a="x" aria-label="Close player">${icon('x', 13, 2.4)}</button></div>`), r = n.querySelector('input');
+  play = { a, n, end: m.t ? m.t + m.len * 1000 : 0, now: (m.t || 0) + from * 1000 };
+  const sync = () => { if (!play || play.a !== a) return; if (document.activeElement !== r || !r.matches(':active')) r.value = a.currentTime; n.querySelector('b').textContent = `${clock(a.currentTime)} / ${clock(m.len)}`; play.now = (m.t || 0) + a.currentTime * 1000; draw(); };
+  a.ontimeupdate = sync; a.onplay = a.onpause = a.onended = () => { n.querySelector('[data-a=pp]').innerHTML = icon(a.paused ? 'play' : 'pause', 17); if (a.ended && play?.a === a) { play.now = Infinity; draw(); } };
+  r.oninput = () => { a.currentTime = +r.value; sync(); };
+  n.onclick = e => { const k = e.target.closest('button')?.dataset.a; if (k === 'x') closePlayer(); if (k === 'pp') a.paused ? a.play() : a.pause(); };
+  stage.append(n); if (from) a.currentTime = from; sync(); a.play().catch(() => n.querySelector('[data-a=pp]').innerHTML = icon('play', 17));
+}
+function closePlayer() { if (!play) return; play.a.pause(); URL.revokeObjectURL(play.a.src); play.n.remove(); play = null; if (doc) draw(); }
 export const startRecording = () => record();
 async function record() {
   try {
     const st = await navigator.mediaDevices.getUserMedia({ audio: true }), r = new MediaRecorder(st), parts = [], id = doc.id, t = Date.now();
     const lamp = c => { const m = root.querySelector('[data-t=mic]'); if (m) m.style.color = c; };
     rec = { r }; r.ondataavailable = x => parts.push(x.data);
-    r.onstop = async () => { rec = null; lamp(''); st.getTracks().forEach(x => x.stop()); const file = await db.addFile(new Blob(parts, { type: r.mimeType })), d = await db.get('items', id); await patchDoc(id, { audio: [...(d.audio || []), { file, len: (Date.now() - t) / 1000 }] }); toast('Recording saved'); };
+    r.onstop = async () => { rec = null; lamp(''); st.getTracks().forEach(x => x.stop()); const file = await db.addFile(new Blob(parts, { type: r.mimeType })), d = await db.get('items', id); await patchDoc(id, { audio: [...(d.audio || []), { file, t, len: (Date.now() - t) / 1000 }] }); toast('Recording saved'); };
     r.start(1000); lamp('#ff6961'); toast('Recording. Tap the microphone to stop.');
   } catch (x) { rec = null; toast(x.name === 'NotAllowedError' ? 'Microphone access was not allowed.' : 'Recording is not available here.'); }
 }
@@ -701,7 +807,7 @@ function recorder(b) {
   const n = el(`<div class="recs">${l.map((a, i) => `<div><button data-play="${i}" aria-label="Play">${icon('play', 18)}</button><span>Recording ${i + 1}<br><small>${len(a.len)}</small></span><button data-del="${i}" class="danger" aria-label="Delete recording">${icon('trash', 19)}</button></div>`).join('')}<button class="big">${rec ? 'Stop Recording' : 'Start Recording'}</button></div>`);
   n.onclick = async e => {
     const k = e.target.closest('button'); if (!k) return;
-    if (k.dataset.play) { player?.pause(); player = new Audio(URL.createObjectURL(await db.fileBlob(l[k.dataset.play].file))); return player.play(); }
+    if (k.dataset.play) { closeLayer(); return openPlayer(l[k.dataset.play]); }
     closeLayer();
     if (k.dataset.del) { if (!await confirmBox('Delete this recording?', 'It will be gone for good.', 'Delete')) return; const a = l[k.dataset.del]; await patchDoc(doc.id, { audio: l.filter(x => x !== a) }); return db.delMany('files', [a.file]); }
     rec ? rec.r.stop() : record();
@@ -714,7 +820,7 @@ export async function exportPdf(id) {
   toast('Preparing PDF', true);
   await flush();
   const d = await db.get('items', id), ps = await db.pagesOf(id);
-  if (!window.PDFLib) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'vendor/pdf-lib.min.js'; s.onload = ok; s.onerror = no; document.head.append(s); });
+  const PDFLib = await pdfLib();
   const out = await PDFLib.PDFDocument.create(), src = new Map();
   out.setTitle(d.name);
   for (const f of new Set(ps.filter(p => p.pdf).map(p => p.pdf.file))) {
