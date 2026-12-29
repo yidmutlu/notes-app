@@ -193,7 +193,8 @@ export function scribble(pts, objs) {
   const turns = k => { let lo = 1e9, hi = -1e9; for (let i = k; i < pts.length; i += 3) { lo = Math.min(lo, pts[i]); hi = Math.max(hi, pts[i]); } const need = (hi - lo) * .3; let n = 0, dir = 0, ext = pts[k]; for (let i = k; i < pts.length; i += 3) { const d = pts[i] - ext; if (!dir) { if (Math.abs(d) > need) { dir = Math.sign(d); ext = pts[i]; } } else if (d * dir > 0) ext = pts[i]; else if (-d * dir > need) { n++; dir = -dir; ext = pts[i]; } } return hi - lo > 8 ? n : 0; };
   if (turns(0) < 5 && turns(1) < 6) return null;
   const me = { t: 's', w: 1, pts }, gone = new Set();
-  for (const o of objs) if (o.t === 's') { let n = 0, t = 0; for (let i = 0; i < o.pts.length; i += 3) { t++; if (hits(me, o.pts[i], o.pts[i + 1], 7)) n++; } if (n >= t * .5) gone.add(o); }
+  for (const o of objs) if (o.t === 's' && o.tool !== 'highlighter') { let n = 0, t = 0; // writing over a highlight must not remove it
+    for (let i = 0; i < o.pts.length; i += 3) { t++; if (hits(me, o.pts[i], o.pts[i + 1], 7)) n++; } if (n >= t * .5) gone.add(o); }
   return gone.size ? objs.filter(o => !gone.has(o)) : null;
 }
 export function closed(pts) {

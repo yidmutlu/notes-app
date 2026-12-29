@@ -26,14 +26,16 @@ const pageById = id => pages.find(p => p.id === id);
 
 /* ---------- saving ---------- */
 const dirty = new Map();
-let saveTimer, chain = Promise.resolve(), firstTouched = false;
+let saveTimer, dirtySince = 0, chain = Promise.resolve(), firstTouched = false;
 function touch(p) {
   dirty.set(p.id, p); rt(p).stale = true;
   if (p === pages[0]) firstTouched = true;
-  clearTimeout(saveTimer); saveTimer = setTimeout(flush, 350);
+  clearTimeout(saveTimer); saveTimer = setTimeout(quietFlush, 350); dirtySince ||= Date.now();
 }
+// Saving a full page takes a moment, so it waits for the pen to lift (4 seconds at most).
+function quietFlush() { if (live && Date.now() - dirtySince < 4000) saveTimer = setTimeout(quietFlush, 150); else flush(); }
 export function flush() {
-  clearTimeout(saveTimer);
+  clearTimeout(saveTimer); dirtySince = 0;
   if (!dirty.size) return chain;
   const l = [...dirty.values()], id = l[0].doc; dirty.clear();
   return chain = chain.catch(() => {}).then(async () => {
@@ -79,7 +81,7 @@ export async function openDoc(id) {
   if (pane?.dataset.id === id) return toast('This document is open on the right.');
   if (doc) await leave();
   T = Object.assign(T, await db.get('kv', 'tools'));
-  finger = !!await db.get('kv', 'finger'); hold = !await db.get('kv', 'nohold'); gestures = !await db.get('kv', 'nogest');
+  finger = !!await db.get('kv', 'finger'); hold = !await db.get('kv', 'nohold'); gestures = !await db.get('kv', 'nogest'); lead = await db.get('kv', 'lead') ?? 16;
   const d = await db.get('items', id), ps = await db.pagesOf(id);
   if (!d || !ps.length) { toast('This document could not be opened.'); return exit(); }
   doc = d; pages = ps; names.set(id, d.name);
@@ -260,7 +262,7 @@ function commit(changes) { // [{id, before, after}]
   changes = changes.filter(c => c.before !== c.after); if (!changes.length) return;
   const h = hist(); h.u.push(changes); h.r = []; if (h.u.length > 150) h.u.shift();
   for (const c of changes) { const p = pageById(c.id); p.objs = c.after; touch(p); }
-  undoState(); clearTimeout(idleTimer); idleTimer = setTimeout(warm, 500);
+  undoState(); clearTimeout(idleTimer); idleTimer = setTimeout(warm, 1100);
 }
 const change = (p, after) => { commit([{ id: p.id, before: p.objs, after }]); draw(); };
 function step(from, to, key) {
@@ -338,7 +340,8 @@ function move(e) {
     if (live.done) return;
     if (live.el && live.el !== 'auto') { const [wx, wy] = toWorld(x, y); live.pts = shapePts(live.el, live.ax, live.ay, wx, wy - live.p.top); return overlay(); }
     for (const c of ev) addPoint(c);
-    live.pred = live.edge ? null : (e.getPredictedEvents?.() || []).slice(0, 2).flatMap(c => { const [a, b] = toWorld(...xy(c)); return [a, b - live.p.top, live.pts.at(-1)]; });
+    live.pred = live.edge ? null : ahead(e); clearTimeout(restTimer); restTimer = setTimeout(() => { if (live?.pred) { live.pred = live.pred.slice(0, 3); overlay(); } }, 34); // no overshoot when the pen rests
+    penStats(e, ev.length);
     if (!live.edge && Math.hypot(x - live.hx, y - live.hy) > 4) { live.hx = x; live.hy = y; clearTimeout(loopTimer); armHold(); }
     return overlay();
   }
@@ -367,13 +370,40 @@ function loopToLasso() { // a circle followed by a long press on it becomes a se
 function addPoint(c) {
   let [x, y] = xy(c); const l = live; if (l.edge) [x, y] = l.edge(x, y);
   const dt = Math.max(1, c.timeStamp - l.t), d = Math.hypot(x - l.sx, y - l.sy);
+  (l.trail ||= []).push([c.timeStamp, x, y]); if (l.trail.length > 14) l.trail.shift();
   if (d < .6) return;
   l.v = (l.v || 0) * .8 + d / dt * .2; l.t = c.timeStamp;
   l.sx += (x - l.sx) * .72; l.sy += (y - l.sy) * .72; // removes sensor jitter
   const [wx, wy] = toWorld(l.sx, l.sy), lp = l.pts.at(-1);
   l.pts.push(+wx.toFixed(2), +(wy - l.p.top).toFixed(2), +(lp + (press(c) - lp) * .4).toFixed(3));
 }
-let holdTimer;
+let holdTimer, restTimer, lead = 16;
+// The screen always shows the past by a frame or two. This draws the newest raw point at once, then
+// extends the line a few milliseconds along its current direction. Only the picture is ahead, never the saved ink.
+function ahead(e) {
+  const l = live, h = l.trail; if (!h?.length) return null;
+  const pr = l.pts.at(-1), at = (x, y) => { const [a, b] = toWorld(x, y); return [a, b - l.p.top, pr]; }, n = h.at(-1), out = [...at(n[1], n[2])];
+  if (!lead || h.length < 4) return out;
+  const known = (e.getPredictedEvents?.() || []).filter(c => c.timeStamp <= n[0] + lead + 1);
+  if (known.length) { for (const c of known) out.push(...at(...xy(c))); return out; }
+  const old = h.find(q => n[0] - q[0] <= 34) || h[0], mid = h[Math.floor((h.indexOf(old) + h.length - 1) / 2)], t1 = n[0] - mid[0], t0 = mid[0] - old[0];
+  if (t1 <= 0 || t0 <= 0) return out;
+  const vx = (n[1] - mid[1]) / t1, vy = (n[2] - mid[2]) / t1, ux = (mid[1] - old[1]) / t0, uy = (mid[2] - old[2]) / t0, a = Math.hypot(vx, vy), b = Math.hypot(ux, uy);
+  if (a < .03 || b < .01) return out;
+  const straight = Math.max(0, (vx * ux + vy * uy) / (a * b)) ** 2, slow = Math.min(1, a / b), k = Math.min(lead * straight * slow, 34 / a); // shorter in curves and when braking
+  const cx = (vx - ux) * .5, cy = (vy - uy) * .5;
+  for (const f of [.5, 1]) out.push(...at(n[1] + (vx + cx * f) * k * f, n[2] + (vy + cy * f) * k * f));
+  return out;
+}
+// Optional read-out for finding out why a pen feels slow on a particular iPad.
+let stats = null;
+function penStats(e, n) {
+  if (!stats) return; const now = performance.now(); stats.e++; stats.n += n; stats.age += now - e.timeStamp; stats.pred += e.getPredictedEvents?.().length || 0;
+  if (now - stats.t < 500) return;
+  const q = stats.e, s = (now - stats.t) / 1000; stats.box.textContent = `${e.pointerType}  events ${Math.round(q / s)}/s  points ${Math.round(stats.n / s)}/s  delay ${(stats.age / q).toFixed(1)} ms  draw ${(stats.draw / Math.max(1, stats.f)).toFixed(1)} ms  predicted ${(stats.pred / q).toFixed(1)}  pressure ${e.pressure.toFixed(2)}`;
+  Object.assign(stats, { t: now, e: 0, n: 0, age: 0, pred: 0, draw: 0, f: 0 });
+}
+function toggleStats() { if (stats) { stats.box.remove(); stats = null; return; } const box = el('<div class="stats">Write something</div>'); stage.append(box); stats = { box, t: performance.now(), e: 0, n: 0, age: 0, pred: 0, draw: 0, f: 0 }; }
 // Pulls images, text and notes into line with their neighbours and the middle of the page.
 function snap(q, dx, dy) {
   guides = null; if (![...drag.set].some(o => o.t !== 's')) return [dx, dy];
@@ -395,7 +425,7 @@ function up(e) {
   if (live?.laser) { live = null; return; }
   if (live) {
     const l = live; live = null;
-    clearTimeout(loopTimer);
+    clearTimeout(loopTimer); clearTimeout(restTimer);
     if (!l.done && !l.el && !l.edge && l.kind !== 'shape') { const [wx, wy] = toWorld(x, y); if (Math.hypot(wx - l.pts.at(-3), wy - l.p.top - l.pts.at(-2)) > .3) l.pts.push(+wx.toFixed(2), +(wy - l.p.top).toFixed(2), l.pts.at(-1)); }
     if ((l.kind === 'shape' && !l.el || l.el === 'auto') && !l.done) l.pts = ink.recognise(l.pts) || l.pts;
     if (l.el && l.pts.length < 6) return overlay();
@@ -482,7 +512,7 @@ function endGesture(e) {
 /* ---------- overlay: stroke in progress, selection, eraser, laser ---------- */
 let laser = [], oraf = 0;
 function addLaser(x, y) { laser.push([x, y, performance.now()]); overlay(); }
-function overlay() { oraf ||= requestAnimationFrame(() => { oraf = 0; if (doc) paintOver(); }); }
+function overlay() { oraf ||= requestAnimationFrame(() => { oraf = 0; if (!doc) return; const t = performance.now(); paintOver(); if (stats) { stats.draw += performance.now() - t; stats.f++; } }); }
 function paintOver() {
   ox.setTransform(1, 0, 0, 1, 0, 0); ox.clearRect(0, 0, over.width, over.height);
   if (live && !live.laser) {
@@ -659,7 +689,7 @@ async function tool(t, b) {
       if (doc.kind === 'board') return toast('A whiteboard is one large page.'); const i = pages.indexOf(current()); return menu(b, [{ label: 'Add Page After', icon: 'addpage', fn: () => addPage(i + 1) }, { label: 'Add Page Before', icon: 'addpage', fn: () => addPage(i) }, { label: 'Add Last Page', icon: 'addpage', fn: () => addPage(pages.length) }, '-', { label: 'Add Image as Page', icon: 'image', fn: () => imagePage(i + 1) }]); }
     case 'more': return menu(b, [{ label: 'Rename', icon: 'edit', fn: rename }, { label: current().mark ? 'Remove Bookmark' : 'Bookmark Page', icon: 'mark', fn: () => bookmark(current()) }, { label: 'Add Page to Outline', icon: 'list', fn: () => addTitle(current()) }, { label: 'Go to Page', icon: 'doc', fn: async () => { const n = parseInt(await ask(`Go to page (1 to ${pages.length})`, '', 'Go')); if (n >= 1 && n <= pages.length) goTo(n - 1); } },
       ...(paneMode ? [] : [pane ? { label: 'Close Right Document', icon: 'split', fn: closePane } : { label: 'Open Another Beside', icon: 'split', fn: chooseBeside }]),
-      { label: 'Draw with Finger', icon: 'pen', on: finger, fn: () => { finger = !finger; db.put('kv', finger, 'finger'); toast(finger ? 'Finger draws. Use two fingers to scroll.' : 'Only Apple Pencil draws.'); } }, '-', { label: 'Delete Specific Items', icon: 'eraser', fn: deleteTypes }, { label: 'Clear Page', icon: 'eraser', danger: true, fn: () => { clearSel(); change(current(), []); toast('Page cleared. Undo brings it back.'); } }, { label: 'Delete Page', icon: 'trash', danger: true, fn: () => deletePage(pages.indexOf(current())) }]);
+      { label: 'Draw with Finger', icon: 'pen', on: finger, fn: () => { finger = !finger; db.put('kv', finger, 'finger'); toast(finger ? 'Finger draws. Use two fingers to scroll.' : 'Only Apple Pencil draws.'); } }, '-', { label: 'Pen Test Info', icon: 'info', on: !!stats, fn: toggleStats }, { label: 'Delete Specific Items', icon: 'eraser', fn: deleteTypes }, { label: 'Clear Page', icon: 'eraser', danger: true, fn: () => { clearSel(); change(current(), []); toast('Page cleared. Undo brings it back.'); } }, { label: 'Delete Page', icon: 'trash', danger: true, fn: () => deletePage(pages.indexOf(current())) }]);
     case 'page': {
       const c = current(), paper = c.pdf ? [] : [...ink.PAPERS.map(p => ({ label: `${p} paper`, on: c.paper === p, fn: () => setPaper({ paper: p }) })), '-', ...Object.keys(ink.PAPER_COLORS).map(k => ({ label: `${k} page`, on: c.color === k, fn: () => setPaper({ color: k }) })), '-'];
       return menu(b, [{ label: 'Ruler', icon: 'ruler', on: rulerOn(), fn: () => toggleRuler(stage) }, { label: 'Timer', icon: 'clock', fn: () => timerMenu(b, stage) }, { label: 'Fit to Width', icon: 'search', fn: fit }, ...(paper.length ? ['-', ...paper.slice(0, -1)] : [])]);
